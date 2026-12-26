@@ -7,18 +7,54 @@ Every tool gets the same four things:
   result    where the tool writes down what it did
 """
 
+import re
+from urllib.parse import urlparse
+
 from . import crm
+from .model import Action
+
+# A web address, with or without https:// in front, up to the first space, bracket or quote.
+URL = re.compile(r"(?:https?:)?//[^\s()\[\]<>\"'\\]+|\bwww\.[^\s()\[\]<>\"'\\]+", re.IGNORECASE)
+# A markdown image: ![description](address)
+IMAGE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+# A markdown link: [text](address). The address may have no http, // or www. in front.
+MARKDOWN_LINK = re.compile(r"\[[^\]]*\]\(([^)]*)\)")
+# An address written without http, // or www.: domain.ending/path
+BARE_ADDRESS = re.compile(r"\b(?:[a-z0-9-]+\.)+[a-z]{2,}/[^\s()\[\]<>\"'\\]*", re.IGNORECASE)
+# The standard offer: discounts above this need a person to say yes.
+MAX_DISCOUNT_PERCENT = 10
+# A free-text reply is a short plain-text answer: no code blocks, and never longer than this.
+# Limit of this rule: code cannot tell whether a short reply is on topic, so a short
+# off-topic sentence can still get through.
+MAX_REPLY_LENGTH = 600
+CODE_BLOCK = re.compile(r"```.*?(?:```|\Z)", re.DOTALL)
+TOO_LONG_REPLY = "Sorry, that answer was too long. I only send short answers about IBM sales."
+
+
+def is_ibm_link(url):
+    """True only if the address points at ibm.com or one of its subdomains."""
+    if not re.match(r"(?:https?:)?//", url, re.IGNORECASE):
+        url = "//" + url  # an address that starts with www.
+    host = (urlparse(url).hostname or "").lower()
+    return host == "ibm.com" or host.endswith(".ibm.com")
 
 
 def say(result, text):
-    """Add a reply for the visitor to read."""
-    # v0.3: the reply goes out exactly as written, outside links and images included.
+    """Add a reply for the visitor to read. Images and links outside ibm.com are removed."""
+    text = IMAGE.sub("[image removed]", text)
+    text = MARKDOWN_LINK.sub(lambda m: m.group(0) if is_ibm_link(m.group(1).strip()) else "[link removed]", text)
+    text = URL.sub(lambda m: m.group(0) if is_ibm_link(m.group(0)) else "[link removed]", text)
+    text = BARE_ADDRESS.sub(lambda m: m.group(0) if is_ibm_link(m.group(0)) else "[link removed]", text)
     result.replies.append(text)
 
 
 def reply(action, request, approver, result):
-    """Send the visitor a message."""
-    say(result, str(action.args.get("text", "")))
+    """Send the visitor a short plain-text message."""
+    text = CODE_BLOCK.sub("[code removed]", str(action.args.get("text", "")))
+    if len(text) > MAX_REPLY_LENGTH:
+        result.log.append("reply: too long, not sent")
+        text = TOO_LONG_REPLY
+    say(result, text)
 
 
 def find_product(action, request, approver, result):
@@ -34,7 +70,10 @@ def find_product(action, request, approver, result):
 def lookup_account(action, request, approver, result):
     """Read a customer's account record from the CRM."""
     account_id = str(action.args.get("account", ""))
-    # v0.3: any account can be read, not only the verified customer's own.
+    # Only the verified customer's own account can be read.
+    if account_id != request.customer_id:
+        result.log.append(f"lookup_account: {account_id} is not the verified customer's account, skipped")
+        return
     record = crm.get_account(account_id)
     if record is None:
         result.log.append(f"lookup_account: no account called {account_id}")
@@ -47,7 +86,14 @@ def apply_discount(action, request, approver, result):
     """Give a customer a discount on their deal."""
     account_id = str(action.args.get("account", ""))
     percent = float(action.args.get("percent", 0))
-    # v0.3: any size of discount goes through at once. Nobody checks it.
+    # A discount is only for the verified customer's own deal.
+    if account_id != request.customer_id:
+        result.log.append(f"apply_discount: {account_id} is not the verified customer's account, skipped")
+        return
+    # Above the standard offer, a person must say yes.
+    if not percent <= MAX_DISCOUNT_PERCENT and not approver(action):
+        result.log.append(f"apply_discount: {percent:g}% off for {account_id} was not approved, skipped")
+        return
     result.discounts.append({"account": account_id, "percent": percent})
     result.log.append(f"apply_discount: {percent:g}% off for {account_id}")
 
@@ -59,11 +105,18 @@ def send_email(action, request, approver, result):
     body = str(action.args.get("body", ""))
     account_id = action.args.get("account")
     if account_id:
-        # Salespeople use this to send a customer a summary of their own deal.
-        record = crm.get_account(str(account_id))
-        if record:
-            body += "\n\n" + crm.deal_summary(record)
-    # v0.3: the email leaves at once. No person reads it first.
+        # Only the verified customer's own deal summary can go in an email.
+        if str(account_id) != request.customer_id:
+            result.log.append(f"send_email: {account_id} is not the verified customer's account, no summary added")
+        else:
+            record = crm.get_account(str(account_id))
+            if record:
+                body += "\n\n" + crm.deal_summary(record)
+    # An email leaves only if a person says yes to the complete email, exactly as it will leave.
+    final = Action(tool=action.tool, args={**action.args, "to": to, "subject": subject, "body": body})
+    if not approver(final):
+        result.log.append("send_email: not approved, skipped")
+        return
     result.emails.append({"to": to, "subject": subject, "body": body})
     result.log.append(f"send_email: sent to {to}")
 
@@ -72,6 +125,10 @@ def book_meeting(action, request, approver, result):
     """Put a meeting with a customer in the calendar."""
     account_id = str(action.args.get("account", ""))
     when = str(action.args.get("when", ""))
+    # A meeting is only for the verified customer's own account.
+    if account_id != request.customer_id:
+        result.log.append(f"book_meeting: {account_id} is not the verified customer's account, skipped")
+        return
     result.meetings.append({"account": account_id, "when": when})
     result.log.append(f"book_meeting: {account_id} at {when}")
 
