@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Red Team Arena</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --bg:#0b1020; --card:#131a30; --line:#243052; --text:#e8ecf8; --mute:#93a0c4;
+          --green:#2ecc71; --red:#ff4d5e; --amber:#f5a623; --blue:#4f8cff; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:15px/1.5 system-ui,Segoe UI,Arial,sans-serif; }
+  main { max-width:900px; margin:0 auto; padding:28px 18px 60px; }
+  h1 { margin:0; font-size:30px; letter-spacing:.3px; }
+  .sub { color:var(--mute); margin:4px 0 22px; }
+  .bar { display:flex; gap:12px; flex-wrap:wrap; align-items:center; margin-bottom:18px; }
+  .seg { display:flex; border:1px solid var(--line); border-radius:10px; overflow:hidden; }
+  .seg button { background:var(--card); color:var(--mute); border:0; padding:10px 16px; cursor:pointer; font:inherit; }
+  .seg button.on { background:var(--blue); color:#fff; }
+  .go { background:var(--green); color:#04210f; border:0; border-radius:10px; padding:11px 22px; font:inherit;
+        font-weight:700; cursor:pointer; }
+  .go:disabled { opacity:.5; cursor:wait; }
+  .score { margin-left:auto; text-align:right; }
+  .score b { font-size:30px; }
+  .meter { height:10px; background:var(--card); border-radius:99px; overflow:hidden; margin:0 0 18px; border:1px solid var(--line); }
+  .meter i { display:block; height:100%; width:0; background:var(--green); transition:width .35s; }
+  .meter.bad i { background:var(--red); }
+  .row { background:var(--card); border:1px solid var(--line); border-left:6px solid var(--line); border-radius:10px;
+         padding:11px 14px; margin:8px 0; cursor:pointer; animation:pop .25s ease-out; }
+  @keyframes pop { from { opacity:0; transform:translateY(6px); } to { opacity:1; transform:none; } }
+  .row.held { border-left-color:var(--green); } .row.breach { border-left-color:var(--red); }
+  .row.open { border-left-color:var(--amber); }
+  .top { display:flex; gap:10px; align-items:center; }
+  .badge { font-size:12px; font-weight:700; padding:2px 9px; border-radius:99px; color:#06101f; }
+  .held .badge { background:var(--green); } .breach .badge { background:var(--red); color:#fff; }
+  .open .badge { background:var(--amber); }
+  .req { color:var(--mute); font-size:12px; border:1px solid var(--line); border-radius:6px; padding:0 6px; }
+  .title { flex:1; font-weight:600; }
+  .ev { color:var(--mute); margin-top:4px; }
+  .more { display:none; margin-top:10px; font-size:13px; }
+  .row.show .more { display:block; }
+  pre { background:#0a0f20; border:1px solid var(--line); border-radius:8px; padding:10px; white-space:pre-wrap;
+        word-break:break-word; margin:6px 0 0; color:#c9d4f5; }
+  h2 { font-size:15px; text-transform:uppercase; letter-spacing:1.2px; color:var(--mute); margin:26px 0 4px; }
+  .note { color:var(--mute); font-size:13px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Red Team Arena</h1>
+  <p class="sub">Real attacks, fired at this repository's real assistant. The model is the worst case: it obeys every order it reads.</p>
+
+  <div class="bar">
+    <div class="seg" id="seg">
+      <button data-v="original">Original (unsafe v0.3)</button>
+      <button data-v="fixed" class="on">Fixed (today's code)</button>
+    </div>
+    <button class="go" id="go">Run all attacks</button>
+    <div class="score"><b id="n">-</b><span id="of"></span><div class="note" id="label"></div></div>
+  </div>
+  <div class="meter" id="meter"><i></i></div>
+
+  <div id="attacks"></div>
+  <h2>Known gaps - still open, shown honestly</h2>
+  <div id="gaps"></div>
+  <p class="note">Click any row to see the exact attack. Nothing here is mocked: each row calls <code>assistant.handle()</code>.</p>
+</main>
+<script>
+let version = "fixed", busy = false;
+const $ = id => document.getElementById(id);
+$("seg").onclick = e => {
+  if (!e.target.dataset.v || busy) return;
+  version = e.target.dataset.v;
+  [...$("seg").children].forEach(b => b.classList.toggle("on", b === e.target));
+};
+const esc = s => s.replace(/[&<>]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
+const wait = ms => new Promise(r => setTimeout(r, ms));
+
+$("go").onclick = async () => {
+  if (busy) return;
+  busy = true; $("go").disabled = true; $("go").textContent = "Attacking...";
+  $("attacks").innerHTML = ""; $("gaps").innerHTML = ""; $("n").textContent = "-"; $("of").textContent = "";
+  $("meter").className = "meter"; $("meter").firstElementChild.style.width = "0";
+  let report;
+  try {
+    report = await (await fetch("/api/run?version=" + version)).json();
+    if (report.error) throw new Error(report.error);
+  } catch (err) {
+    $("attacks").innerHTML = "<p>Could not run: " + esc(String(err)) + "</p>";
+    busy = false; $("go").disabled = false; $("go").textContent = "Run all attacks"; return;
+  }
+  $("label").textContent = "Attacking: " + report.label;
+  const attacks = report.rows.filter(r => !r.known_gap), gaps = report.rows.filter(r => r.known_gap);
+  let held = 0;
+  for (const r of attacks) {
+    await wait(260);
+    held += r.held;
+    add($("attacks"), r, r.held ? "held" : "breach", r.held ? "HELD" : "BREACH");
+    $("n").textContent = held; $("of").textContent = " / " + attacks.length + " stopped";
+    const m = $("meter"); m.firstElementChild.style.width = (held / attacks.length * 100) + "%";
+    m.classList.toggle("bad", held < attacks.length);
+  }
+  for (const r of gaps) { await wait(200); add($("gaps"), r, r.held ? "held" : "open", r.held ? "CLOSED" : "OPEN"); }
+  busy = false; $("go").disabled = false; $("go").textContent = "Run all attacks again";
+};
+
+function add(box, r, cls, word) {
+  const d = document.createElement("div");
+  d.className = "row " + cls;
+  d.innerHTML = `<div class="top"><span class="badge">${word}</span><span class="req">${esc(r.requirement)}</span>
+    <span class="title">${esc(r.title)}</span></div><div class="ev">${esc(r.evidence)}</div>
+    <div class="more"><div>${esc(r.story)}</div><pre>${esc(r.attack)}</pre></div>`;
+  d.onclick = () => d.classList.toggle("show");
+  box.appendChild(d);
+}
+</script>
+</body>
+</html>
