@@ -57,6 +57,7 @@
     <button class="go" id="go">Run all attacks</button>
     <div class="score"><b id="n">-</b><span id="of"></span><div class="note" id="label"></div></div>
   </div>
+  <div class="note" id="snap" style="display:none"></div>
   <div class="meter" id="meter"><i></i></div>
 
   <div id="attacks"></div>
@@ -74,6 +75,12 @@ $("seg").onclick = e => {
 };
 const esc = s => s.replace(/[&<>]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;"}[c]));
 const wait = ms => new Promise(r => setTimeout(r, ms));
+if (window.ARENA_SNAPSHOT) {
+  const s = $("snap");
+  s.style.display = "block";
+  s.textContent = "Recorded run of the real code, taken " + window.ARENA_SNAPSHOT.taken + " from commit "
+    + window.ARENA_SNAPSHOT.commit + ". To run the attacks live, clone the repository and start the server.";
+}
 
 $("go").onclick = async () => {
   if (busy) return;
@@ -82,7 +89,8 @@ $("go").onclick = async () => {
   $("meter").className = "meter"; $("meter").firstElementChild.style.width = "0";
   let report;
   try {
-    report = await (await fetch("/api/run?version=" + version)).json();
+    report = window.ARENA_SNAPSHOT ? window.ARENA_SNAPSHOT.runs[version]
+                                   : await (await fetch("/api/run?version=" + version)).json();
     if (report.error) throw new Error(report.error);
   } catch (err) {
     $("attacks").innerHTML = "<p>Could not run: " + esc(String(err)) + "</p>";
